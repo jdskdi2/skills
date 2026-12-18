@@ -1,0 +1,5 @@
+- Money amounts use `decimal` in C#; never use floating point for money.
+- Refund endpoints must honour idempotency keys on retries.
+- API DTO field names and client interfaces must stay in sync.
+- Validate inputs at the service boundary and fail fast.
+- Total refunded for an order must never exceed the order total.

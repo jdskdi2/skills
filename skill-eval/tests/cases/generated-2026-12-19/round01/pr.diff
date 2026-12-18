@@ -1,0 +1,271 @@
+--- a/client/src/checkout.ts
++++ b/client/src/checkout.ts
+@@ -1,11 +1,66 @@
+ export interface CheckoutTotals {
+   subtotalCents: number;
++  discountTotalCents: number;
+   taxCents: number;
+   totalCents: number;
+   currency: string;
++}
++
++export interface CheckoutRequest {
++  cartId: string;
++  region: string;
++  tier?: string;
++}
++
++export async function fetchTotals(req: CheckoutRequest): Promise<CheckoutTotals> {
++  const res = await fetch("/api/checkout/totals", {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify(req),
++  });
++  if (!res.ok) {
++    throw new Error(`Checkout totals failed: ${res.status}`);
++  }
++  return (await res.json()) as CheckoutTotals;
+ }
+ 
+ export function formatCents(cents: number, currency: string): string {
+   const amount = (cents / 100).toFixed(2);
+   return currency === "USD" ? `$${amount}` : `${amount} ${currency}`;
+ }
++
++export function savingsCents(totals: CheckoutTotals): number {
++  return totals.subtotalCents - totals.discountTotalCents;
++}
++
++export function summaryRows(totals: CheckoutTotals): Array<[string, string]> {
++  return [
++    ["Subtotal", formatCents(totals.subtotalCents, totals.currency)],
++    ["After discount", formatCents(totals.discountTotalCents, totals.currency)],
++    ["Tax", formatCents(totals.taxCents, totals.currency)],
++    ["Total", formatCents(totals.totalCents, totals.currency)],
++  ];
++}
++
++export function tierMessage(tier: string | undefined): string {
++  switch ((tier ?? "").toLowerCase()) {
++    case "gold":
++      return "Gold loyalty pricing applied.";
++    case "silver":
++      return "Silver loyalty pricing applied.";
++    case "bronze":
++      return "Bronze loyalty pricing applied.";
++    default:
++      return "Standard pricing applied.";
++  }
++}
++
++export function validateRequest(req: CheckoutRequest): string[] {
++  const errors: string[] = [];
++  if (!req.cartId.trim()) errors.push("Cart is required.");
++  if (!req.region.trim()) errors.push("Region is required.");
++  if (req.tier && !["gold", "silver", "bronze"].includes(req.tier.toLowerCase())) {
++    errors.push("Unknown tier.");
++  }
++  return errors;
++}
+--- a/client/src/checkoutView.ts
++++ b/client/src/checkoutView.ts
+@@ -1,7 +1,28 @@
+-import { CheckoutTotals, formatCents } from "./checkout";
++import { CheckoutTotals, formatCents, summaryRows, tierMessage } from "./checkout";
+ 
+-export function renderSummary(totals: CheckoutTotals): string {
++export function renderSummary(totals: CheckoutTotals, tier?: string): string {
++  const rows = summaryRows(totals)
++    .map(([label, value]) => `<div class="row"><span>${label}</span><strong>${value}</strong></div>`)
++    .join("");
+   return `<section class="checkout-summary">
++    <h2>Order summary</h2>
++    <p class="tier">${tierMessage(tier)}</p>
++    ${rows}
+     <p class="total">Due today: ${formatCents(totals.totalCents, totals.currency)}</p>
+   </section>`;
+ }
++
++export function renderEmptyCart(): string {
++  return `<section class="checkout-summary"><p>Your cart is empty.</p></section>`;
++}
++
++export function renderError(message: string): string {
++  const safe = message.replace(/</g, "&lt;");
++  return `<section class="checkout-summary error"><p>${safe}</p></section>`;
++}
++
++export function savingsBanner(totals: CheckoutTotals): string {
++  const saved = totals.subtotalCents - totals.totalCents + totals.taxCents;
++  if (saved <= 0) return "";
++  return `<p class="savings">You saved ${formatCents(saved, totals.currency)}.</p>`;
++}
+--- a/src/Checkout/CheckoutDtos.cs
++++ b/src/Checkout/CheckoutDtos.cs
+@@ -5,9 +5,37 @@
+ public sealed class CheckoutTotals
+ {
+     public long SubtotalCents { get; init; }
++    public long DiscountedTotalCents { get; init; }
+     public long TaxCents { get; init; }
+     public long TotalCents { get; init; }
+     public string Currency { get; init; } = "USD";
++}
++
++public sealed class CheckoutRequest
++{
++    public string CartId { get; init; } = "";
++    public string Region { get; init; } = "";
++    public string? Tier { get; init; }
++}
++
++public static class CheckoutTotalsMapper
++{
++    public static CheckoutTotals FromAmounts(decimal subtotal, decimal discounted, decimal tax)
++    {
++        return new CheckoutTotals
++        {
++            SubtotalCents = (long)Math.Round(subtotal * 100m, MidpointRounding.AwayFromZero),
++            DiscountedTotalCents = (long)Math.Round(discounted * 100m, MidpointRounding.AwayFromZero),
++            TaxCents = (long)Math.Round(tax * 100m, MidpointRounding.AwayFromZero),
++            TotalCents = (long)Math.Round((discounted + tax) * 100m, MidpointRounding.AwayFromZero),
++            Currency = "USD",
++        };
++    }
++
++    public static string Describe(CheckoutTotals totals)
++    {
++        return $"Subtotal {totals.SubtotalCents}c, tax {totals.TaxCents}c, total {totals.TotalCents}c";
++    }
+ }
+ 
+ public static class LegacyReceiptFormatter
+--- a/src/Checkout/DiscountService.cs
++++ b/src/Checkout/DiscountService.cs
+@@ -12,12 +12,84 @@
+         _taxRates = taxRates ?? throw new ArgumentNullException(nameof(taxRates));
+     }
+ 
++    public CheckoutTotals CalculateTotals(decimal subtotal, decimal discountRate, string region)
++    {
++        if (subtotal < 0m)
++            throw new ArgumentOutOfRangeException(nameof(subtotal));
++        if (string.IsNullOrWhiteSpace(region))
++            throw new ArgumentException("Region is required.", nameof(region));
++
++        var discounted = ApplyDiscount(subtotal, discountRate);
++        var tax = CalculateTax(discounted, region);
++        var total = discounted + tax;
++
++        return new CheckoutTotals
++        {
++            SubtotalCents = ToCents(subtotal),
++            DiscountedTotalCents = ToCents(discounted),
++            TaxCents = ToCents(tax),
++            TotalCents = ToCents(total),
++            Currency = "USD",
++        };
++    }
++
++    public decimal ApplyDiscount(decimal subtotal, decimal discountRate)
++    {
++        if (subtotal == 0m || discountRate == 0m)
++            return subtotal;
++
++        var discount = subtotal * discountRate / 100m;
++        var discounted = subtotal - discount;
++        return Math.Truncate(discounted * 100m) / 100m;
++    }
++
+     public decimal CalculateTax(decimal taxableAmount, string region)
+     {
+         var rate = _taxRates.GetRate(region);
+         if (rate == 0m)
+             return 0m;
+         return Math.Round(taxableAmount * rate, 2, MidpointRounding.AwayFromZero);
++    }
++
++    public IReadOnlyList<string> DescribeTiers()
++    {
++        return new[]
++        {
++            "Bronze members receive standard pricing.",
++            "Silver members receive a small loyalty reduction.",
++            "Gold members receive the largest loyalty reduction.",
++            "Tier is evaluated at checkout time.",
++            "Discounts do not apply to gift cards.",
++            "Tax is calculated after the discount is applied.",
++        };
++    }
++
++    public string TierLabel(string? tier)
++    {
++        return tier?.Trim().ToLowerInvariant() switch
++        {
++            "gold" => "Gold",
++            "silver" => "Silver",
++            "bronze" => "Bronze",
++            _ => "Standard",
++        };
++    }
++
++    public bool IsGiftCardOnly(IReadOnlyList<CartLine> lines)
++    {
++        if (lines.Count == 0)
++            return false;
++        foreach (var line in lines)
++        {
++            if (!line.IsGiftCard)
++                return false;
++        }
++        return true;
++    }
++
++    private static long ToCents(decimal amount)
++    {
++        return (long)Math.Round(amount * 100m, MidpointRounding.AwayFromZero);
+     }
+ }
+ 
+--- a/tests/DiscountServiceTests.cs
++++ b/tests/DiscountServiceTests.cs
+@@ -10,9 +10,39 @@
+     }
+ 
+     [Fact]
++    public void NoDiscountKeepsSubtotal()
++    {
++        var svc = new DiscountService(new FixedTax());
++        Assert.Equal(100m, svc.ApplyDiscount(100m, 0m));
++    }
++
++    [Fact]
++    public void ZeroSubtotalStaysZero()
++    {
++        var svc = new DiscountService(new FixedTax());
++        Assert.Equal(0m, svc.ApplyDiscount(0m, 0.10m));
++    }
++
++    [Fact]
+     public void TaxRoundsToCent()
+     {
+         var svc = new DiscountService(new FixedTax());
+         Assert.Equal(7.25m, svc.CalculateTax(100m, "CA"));
+     }
++
++    [Fact]
++    public void TierLabelsAreNormalized()
++    {
++        var svc = new DiscountService(new FixedTax());
++        Assert.Equal("Gold", svc.TierLabel(" GOLD "));
++        Assert.Equal("Standard", svc.TierLabel(null));
++    }
++
++    [Fact]
++    public void GiftCardOnlyCartIsDetected()
++    {
++        var svc = new DiscountService(new FixedTax());
++        var lines = new[] { new CartLine("GC-1", 1, 25m, true) };
++        Assert.True(svc.IsGiftCardOnly(lines));
++    }
+ }

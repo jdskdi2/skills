@@ -1,0 +1,5 @@
+- Cache inventory reads for five minutes to reduce database load.
+- Stock decrements must be serialized so availability never goes negative.
+- API DTO field names and client interfaces must stay in sync.
+- Validate inputs at the service boundary and fail fast.
+- Cache keys must identify everything the cached value depends on.

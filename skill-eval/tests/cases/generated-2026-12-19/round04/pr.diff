@@ -1,0 +1,229 @@
+--- a/client/src/refundView.ts
++++ b/client/src/refundView.ts
+@@ -1,5 +1,23 @@
+-import { RefundDto, formatAmount } from "./refunds";
++import { RefundDto, formatAmount, refundLabel } from "./refunds";
+ 
+ export function renderRefund(dto: RefundDto): string {
+-  return `<section class="refund"><p>${formatAmount(dto.amount)}</p></section>`;
++  return `<section class="refund">
++    <h2>Refund issued</h2>
++    <p>${refundLabel(dto)}</p>
++    <p>Amount: ${formatAmount(dto.amount)}</p>
++    <p>Issued: ${new Date(dto.createdAtUtc).toLocaleString()}</p>
++  </section>`;
+ }
++
++export function renderRefundForm(orderId: string): string {
++  return `<form class="refund-form" data-order="${orderId}">
++    <label>Amount <input name="amount" type="number" step="0.01" min="0" /></label>
++    <label>Reason <input name="reason" type="text" /></label>
++    <button type="submit">Issue refund</button>
++  </form>`;
++}
++
++export function renderRefundError(message: string): string {
++  const safe = message.replace(/</g, "&lt;");
++  return `<section class="refund error"><p>${safe}</p></section>`;
++}
+--- a/client/src/refunds.ts
++++ b/client/src/refunds.ts
+@@ -5,6 +5,42 @@
+   createdAtUtc: string;
+ }
+ 
++export interface RefundRequest {
++  orderId: string;
++  amount: number;
++  reason: string;
++}
++
++export async function requestRefund(
++  req: RefundRequest,
++  idempotencyKey: string,
++): Promise<RefundDto> {
++  const res = await fetch("/api/refunds", {
++    method: "POST",
++    headers: {
++      "Content-Type": "application/json",
++      "Idempotency-Key": idempotencyKey,
++    },
++    body: JSON.stringify(req),
++  });
++  if (!res.ok) {
++    throw new Error(`Refund failed: ${res.status}`);
++  }
++  return (await res.json()) as RefundDto;
++}
++
+ export function formatAmount(amount: number): string {
+   return `$${amount.toFixed(2)}`;
+ }
++
++export function validateRefund(req: RefundRequest): string[] {
++  const errors: string[] = [];
++  if (!req.orderId.trim()) errors.push("Order is required.");
++  if (!(req.amount > 0)) errors.push("Amount must be positive.");
++  if (!req.reason.trim()) errors.push("Reason is required.");
++  return errors;
++}
++
++export function refundLabel(dto: RefundDto): string {
++  return `${formatAmount(dto.amount)} refunded for order ${dto.orderId}`;
++}
+--- a/src/Payments/RefundDtos.cs
++++ b/src/Payments/RefundDtos.cs
+@@ -18,6 +18,40 @@
+     public DateTimeOffset CreatedAtUtc { get; init; }
+ }
+ 
++public sealed class RefundDto
++{
++    public string Id { get; init; } = "";
++    public string OrderId { get; init; } = "";
++    public decimal Amount { get; init; }
++    public string CreatedAtUtc { get; init; } = "";
++}
++
++public sealed class RefundRequest
++{
++    public string OrderId { get; init; } = "";
++    public decimal Amount { get; init; }
++    public string Reason { get; init; } = "";
++}
++
++public static class RefundMapper
++{
++    public static RefundDto ToDto(Refund refund)
++    {
++        return new RefundDto
++        {
++            Id = refund.Id.ToString(),
++            OrderId = refund.OrderId,
++            Amount = refund.Amount,
++            CreatedAtUtc = refund.CreatedAtUtc.ToUniversalTime().ToString("o"),
++        };
++    }
++
++    public static string Summary(Refund refund)
++    {
++        return $"{refund.Amount:0.00} refunded for {refund.OrderId}";
++    }
++}
++
+ public static class LegacyRefundEmail
+ {
+     public static string Subject(Order order, Refund refund)
+--- a/src/Payments/RefundService.cs
++++ b/src/Payments/RefundService.cs
+@@ -19,24 +19,51 @@
+     public async Task<Refund> IssueRefundAsync(
+         string orderId, decimal amount, string idempotencyKey, CancellationToken ct = default)
+     {
++        if (string.IsNullOrWhiteSpace(orderId))
++            throw new ArgumentException("Order is required.", nameof(orderId));
++        if (amount <= 0m)
++            throw new ArgumentOutOfRangeException(nameof(amount));
++        if (string.IsNullOrWhiteSpace(idempotencyKey))
++            throw new ArgumentException("Idempotency key is required.", nameof(idempotencyKey));
++
++        var existing = await _store.FindByIdempotencyKeyAsync(idempotencyKey, ct);
++        if (existing is not null)
++            return existing;
++
+         var order = await _orders.GetAsync(orderId, ct)
+             ?? throw new InvalidOperationException("Order not found.");
++
+         var ageDays = (DateTimeOffset.UtcNow - order.PlacedAtUtc).TotalDays;
+         if (ageDays > 30)
+             throw new InvalidOperationException("Refund window has closed.");
+-        if (amount != order.Total)
+-            throw new InvalidOperationException("Only full refunds are supported.");
++
++        var alreadyRefunded = await _store.TotalRefundedAsync(orderId, ct);
++        var netAmount = amount - alreadyRefunded;
++        if (netAmount <= 0m)
++            throw new InvalidOperationException("Nothing left to refund.");
++        if (alreadyRefunded + netAmount > order.Total)
++            throw new InvalidOperationException("Refund exceeds order total.");
+ 
+         var refund = new Refund
+         {
+             Id = Guid.NewGuid(),
+             OrderId = orderId,
+-            Amount = amount,
++            Amount = Math.Round(netAmount, 2, MidpointRounding.AwayFromZero),
+             IdempotencyKey = idempotencyKey,
+             CreatedAtUtc = DateTimeOffset.UtcNow,
+         };
+         await _store.InsertAsync(refund, ct);
+         return refund;
++    }
++
++    public IReadOnlyList<string> RefundReasons()
++    {
++        return new[] { "damaged", "wrong-item", "changed-mind", "late-delivery" };
++    }
++
++    public string Describe(Refund refund)
++    {
++        return $"Refund {refund.Amount:0.00} for order {refund.OrderId}";
+     }
+ }
+ 
+--- a/tests/RefundServiceTests.cs
++++ b/tests/RefundServiceTests.cs
+@@ -7,9 +7,51 @@
+ 
+ public sealed class RefundServiceTests
+ {
++    private sealed class FakeRefunds : IRefundStore
++    {
++        public decimal Total;
++        public Task<Refund?> FindByIdempotencyKeyAsync(string key, CancellationToken ct) =>
++            Task.FromResult<Refund?>(null);
++        public Task<decimal> TotalRefundedAsync(string orderId, CancellationToken ct) =>
++            Task.FromResult(Total);
++        public Task InsertAsync(Refund refund, CancellationToken ct)
++        {
++            Total += refund.Amount;
++            return Task.CompletedTask;
++        }
++    }
++
++    private sealed class FakeOrders : IOrderStore
++    {
++        public Task<Order?> GetAsync(string orderId, CancellationToken ct) =>
++            Task.FromResult<Order?>(new Order
++            {
++                Id = orderId,
++                Total = 100m,
++                PlacedAtUtc = DateTimeOffset.UtcNow.AddDays(-5),
++            });
++    }
++
+     [Fact]
+-    public void Placeholder()
++    public async Task PartialRefundIsAccepted()
+     {
+-        Assert.True(true);
++        var svc = new RefundService(new FakeRefunds(), new FakeOrders());
++        var refund = await svc.IssueRefundAsync("o-1", 25m, "key-1");
++        Assert.Equal(25m, refund.Amount);
++    }
++
++    [Fact]
++    public async Task NonPositiveAmountIsRejected()
++    {
++        var svc = new RefundService(new FakeRefunds(), new FakeOrders());
++        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
++            () => svc.IssueRefundAsync("o-1", 0m, "key-2"));
++    }
++
++    [Fact]
++    public void ReasonsAreListed()
++    {
++        var svc = new RefundService(new FakeRefunds(), new FakeOrders());
++        Assert.Contains("damaged", svc.RefundReasons());
+     }
+ }

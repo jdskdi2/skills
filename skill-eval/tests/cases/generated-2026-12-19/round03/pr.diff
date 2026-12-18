@@ -1,0 +1,246 @@
+--- a/client/src/reservationView.ts
++++ b/client/src/reservationView.ts
+@@ -1,5 +1,17 @@
+-import { ReservationDto, quantityLabel } from "./reservations";
++import { ReservationDto, isConfirmed, quantityLabel, statusLabel } from "./reservations";
+ 
+ export function renderReservation(dto: ReservationDto): string {
+-  return `<section class="reservation"><p>${quantityLabel(dto)}</p></section>`;
++  const badge = isConfirmed(dto) ? "badge-ok" : "badge-wait";
++  return `<section class="reservation">
++    <h2>${dto.productId}</h2>
++    <p>${quantityLabel(dto)} at ${dto.warehouseId}</p>
++    <span class="${badge}">${statusLabel(dto)}</span>
++  </section>`;
+ }
++
++export function renderReservationList(items: ReservationDto[]): string {
++  if (items.length === 0) {
++    return `<section class="reservations"><p>No reservations.</p></section>`;
++  }
++  return `<section class="reservations">${items.map(renderReservation).join("")}</section>`;
++}
+--- a/client/src/reservations.ts
++++ b/client/src/reservations.ts
+@@ -3,8 +3,35 @@
+   productId: string;
+   warehouseId: string;
+   quantityUnits: number;
++  status: number;
++}
++
++export async function fetchReservation(id: string): Promise<ReservationDto> {
++  const res = await fetch(`/api/reservations/${encodeURIComponent(id)}`);
++  if (!res.ok) {
++    throw new Error(`Reservation failed: ${res.status}`);
++  }
++  return (await res.json()) as ReservationDto;
++}
++
++export function isConfirmed(dto: ReservationDto): boolean {
++  return dto.status === 1;
++}
++
++export function statusLabel(dto: ReservationDto): string {
++  if (isConfirmed(dto)) return "Confirmed";
++  if (dto.status === 2) return "Cancelled";
++  return "Pending";
+ }
+ 
+ export function quantityLabel(dto: ReservationDto): string {
+   return `${dto.quantityUnits} units`;
+ }
++
++export function sortByWarehouse(items: ReservationDto[]): ReservationDto[] {
++  return [...items].sort((a, b) => a.warehouseId.localeCompare(b.warehouseId));
++}
++
++export function totalUnits(items: ReservationDto[]): number {
++  return items.reduce((sum, item) => sum + item.quantityUnits, 0);
++}
+--- a/src/Inventory/InventoryCache.cs
++++ b/src/Inventory/InventoryCache.cs
+@@ -1,4 +1,5 @@
+ using System;
++using System.Collections.Concurrent;
+ using System.Threading;
+ using System.Threading.Tasks;
+ 
+@@ -6,6 +7,8 @@
+ 
+ public sealed class InventoryCache
+ {
++    private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(30);
++    private readonly ConcurrentDictionary<string, (int Value, DateTimeOffset ExpiresAt)> _entries = new();
+     private readonly IStockStore _stock;
+ 
+     public InventoryCache(IStockStore stock)
+@@ -16,6 +19,24 @@
+     public async Task<int> GetAvailableAsync(
+         string productId, string warehouseId, CancellationToken ct = default)
+     {
+-        return await _stock.GetAvailableAsync(productId, warehouseId, ct);
++        var key = $"stock:{productId}";
++        if (_entries.TryGetValue(key, out var entry) && entry.ExpiresAt > DateTimeOffset.UtcNow)
++            return entry.Value;
++
++        var value = await _stock.GetAvailableAsync(productId, warehouseId, ct);
++        _entries[key] = (value, DateTimeOffset.UtcNow + Ttl);
++        return value;
++    }
++
++    public void Invalidate(string productId, string warehouseId)
++    {
++        _entries.TryRemove($"stock:{productId}:{warehouseId}", out _);
++    }
++
++    public int EntryCount => _entries.Count;
++
++    public void Clear()
++    {
++        _entries.Clear();
+     }
+ }
+--- a/src/Inventory/ReservationDtos.cs
++++ b/src/Inventory/ReservationDtos.cs
+@@ -20,6 +20,35 @@
+     public ReservationStatus Status { get; init; }
+ }
+ 
++public sealed class ReservationDto
++{
++    public string Id { get; init; } = "";
++    public string ProductId { get; init; } = "";
++    public string WarehouseId { get; init; } = "";
++    public int QuantityUnits { get; init; }
++    public ReservationStatus Status { get; init; }
++}
++
++public static class ReservationMapper
++{
++    public static ReservationDto ToDto(Reservation reservation)
++    {
++        return new ReservationDto
++        {
++            Id = reservation.Id.ToString(),
++            ProductId = reservation.ProductId,
++            WarehouseId = reservation.WarehouseId,
++            QuantityUnits = reservation.QuantityUnits,
++            Status = reservation.Status,
++        };
++    }
++
++    public static string Summary(Reservation reservation)
++    {
++        return $"{reservation.ProductId} x{reservation.QuantityUnits} ({reservation.Status})";
++    }
++}
++
+ public static class LegacyWarehouseLabels
+ {
+     public static string ShortLabel(string warehouseName)
+--- a/src/Inventory/ReservationService.cs
++++ b/src/Inventory/ReservationService.cs
+@@ -8,6 +8,7 @@
+ public sealed class ReservationService
+ {
+     private readonly IStockStore _stock;
++    private readonly SemaphoreSlim _gate = new(1, 1);
+ 
+     public ReservationService(IStockStore stock)
+     {
+@@ -15,25 +16,51 @@
+     }
+ 
+     public async Task<Reservation> ReserveAsync(
+-        string productId, string warehouseId, int quantityCases, CancellationToken ct = default)
++        string productId, string warehouseId, int quantityUnits, CancellationToken ct = default)
+     {
+-        // Suppliers ship in cases of 12 units.
+-        var quantityUnits = quantityCases * 12;
+-        var available = await _stock.GetAvailableAsync(productId, warehouseId, ct);
+-        if (available < quantityUnits)
+-            throw new InvalidOperationException("Insufficient stock.");
++        if (string.IsNullOrWhiteSpace(productId))
++            throw new ArgumentException("Product is required.", nameof(productId));
++        if (quantityUnits <= 0)
++            throw new ArgumentOutOfRangeException(nameof(quantityUnits));
+ 
+-        await _stock.DecrementAsync(productId, warehouseId, quantityUnits, ct);
+-        var reservation = new Reservation
++        await _gate.WaitAsync(ct);
++        try
+         {
+-            Id = Guid.NewGuid(),
+-            ProductId = productId,
+-            WarehouseId = warehouseId,
+-            QuantityUnits = quantityUnits,
+-            Status = ReservationStatus.Confirmed,
+-        };
+-        await _stock.InsertReservationAsync(reservation, ct);
+-        return reservation;
++            var available = await _stock.GetAvailableAsync(productId, warehouseId, ct);
++            if (available < quantityUnits)
++                throw new InvalidOperationException("Insufficient stock.");
++
++            await _stock.DecrementAsync(productId, warehouseId, quantityUnits, ct);
++            var reservation = new Reservation
++            {
++                Id = Guid.NewGuid(),
++                ProductId = productId,
++                WarehouseId = warehouseId,
++                QuantityUnits = quantityUnits,
++                Status = ReservationStatus.Confirmed,
++            };
++            await _stock.InsertReservationAsync(reservation, ct);
++            return reservation;
++        }
++        finally
++        {
++            _gate.Release();
++        }
++    }
++
++    public async Task<int> AvailableAsync(string productId, string warehouseId, CancellationToken ct = default)
++    {
++        return await _stock.GetAvailableAsync(productId, warehouseId, ct);
++    }
++
++    public IReadOnlyList<string> WarehouseCodes()
++    {
++        return new[] { "SEOUL-1", "BUSAN-1", "INCHEON-1" };
++    }
++
++    public string Describe(Reservation reservation)
++    {
++        return $"{reservation.QuantityUnits} x {reservation.ProductId} @ {reservation.WarehouseId}";
+     }
+ }
+ 
+--- a/tests/ReservationServiceTests.cs
++++ b/tests/ReservationServiceTests.cs
+@@ -21,6 +21,24 @@
+     }
+ 
+     [Fact]
++    public async Task ReserveDecrementsStock()
++    {
++        var stock = new FakeStock();
++        var svc = new ReservationService(stock);
++        var reservation = await svc.ReserveAsync("sku-1", "SEOUL-1", 5);
++        Assert.Equal(95, stock.Available);
++        Assert.Equal(ReservationStatus.Confirmed, reservation.Status);
++    }
++
++    [Fact]
++    public async Task ReserveRejectsNonPositiveQuantity()
++    {
++        var svc = new ReservationService(new FakeStock());
++        await Assert.ThrowsAsync<System.ArgumentOutOfRangeException>(
++            () => svc.ReserveAsync("sku-1", "SEOUL-1", 0));
++    }
++
++    [Fact]
+     public void WarehouseCodesAreListed()
+     {
+         var svc = new ReservationService(new FakeStock());

@@ -1,0 +1,5 @@
+- Store instants in UTC and convert only for display.
+- API DTO field names and client interfaces must stay in sync.
+- Background handlers must tolerate being retried.
+- Validate inputs at the service boundary and fail fast.
+- New scheduling branches need a unit test.

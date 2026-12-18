@@ -1,0 +1,5 @@
+- Money amounts use `decimal` in C# and integer cents on the wire.
+- Tax is calculated after discounts, never before.
+- API DTO field names and client interfaces must stay in sync.
+- Validate inputs at the service boundary and fail fast.
+- New calculation branches need a unit test.

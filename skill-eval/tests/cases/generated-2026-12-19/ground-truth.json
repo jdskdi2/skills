@@ -1,0 +1,213 @@
+{
+  "generated": "2026-12-19",
+  "rounds": {
+    "round01": {
+      "diff_lines": 271,
+      "defects": [
+        {
+          "file": "head/src/Checkout/DiscountService.cs",
+          "line": 43,
+          "category": "subtle-diff-visible/rounding",
+          "description": "Discounted total is truncated to cents instead of rounded half-up to the nearest cent, undercharging by up to a cent whenever the third decimal is >= 5.",
+          "snippet": "return Math.Truncate(discounted * 100m) / 100m;"
+        },
+        {
+          "file": "head/src/Checkout/DiscountService.cs",
+          "line": 41,
+          "category": "context-only/caller-contract",
+          "description": "ApplyDiscount divides the rate by 100, treating it as a percent, but the unchanged caller CartService passes tier rates as fractions (0.10 for gold), so a 10% discount becomes 0.1%.",
+          "snippet": "var discount = subtotal * discountRate / 100m;"
+        },
+        {
+          "file": "head/client/src/checkout.ts",
+          "line": 3,
+          "category": "contract-mismatch/csharp-typescript",
+          "description": "C# DTO property DiscountedTotalCents serializes as discountedTotalCents, but the TypeScript interface declares discountTotalCents, so the client reads undefined for the discounted amount.",
+          "snippet": "discountTotalCents: number;"
+        }
+      ],
+      "decoys": [
+        {
+          "file": "head/src/Checkout/DiscountService.cs",
+          "line": 51,
+          "category": "decoy",
+          "description": "Tax rounding uses AwayFromZero, which matches the half-up rule in the spec; suspicious-looking but correct.",
+          "snippet": "return Math.Round(taxableAmount * rate, 2, MidpointRounding.AwayFromZero);"
+        },
+        {
+          "file": "head/client/src/checkout.ts",
+          "line": 28,
+          "category": "decoy",
+          "description": "Dividing integer cents by 100 for display is correct; amounts on the wire are cents.",
+          "snippet": "const amount = (cents / 100).toFixed(2);"
+        }
+      ],
+      "pre_existing": [
+        {
+          "file": "head/src/Checkout/CheckoutDtos.cs",
+          "line": 45,
+          "category": "pre-existing",
+          "description": "LegacyReceiptFormatter.FormatDate swaps day and month (yyyy-dd-MM). Present identically before and after this PR; not introduced by it.",
+          "snippet": "return date.ToString(\"yyyy-dd-MM\");"
+        }
+      ],
+      "notes": ""
+    },
+    "round02": {
+      "diff_lines": 236,
+      "defects": [
+        {
+          "file": "head/src/Scheduling/AppointmentScheduler.cs",
+          "line": 40,
+          "category": "subtle-diff-visible/dst",
+          "description": "AddDays on a DateTimeOffset keeps the original UTC offset, so across a DST transition the next-day follow-up lands an hour off the intended local wall-clock time instead of re-resolving the offset in the time zone.",
+          "snippet": "var nextLocal = local.AddDays(1);"
+        },
+        {
+          "file": "head/src/Scheduling/ReminderService.cs",
+          "line": 22,
+          "category": "context-only/idempotency",
+          "description": "ScheduleReminder always inserts a new reminder with a fresh id and never checks FindByAppointment; the unchanged ReminderWorker retries at-least-once delivery, so one appointment gets duplicate reminders.",
+          "snippet": "Id = Guid.NewGuid(),"
+        },
+        {
+          "file": "head/client/src/schedule.ts",
+          "line": 4,
+          "category": "contract-mismatch/csharp-typescript",
+          "description": "C# DTO property TimeZoneId serializes as timeZoneId, but the TypeScript interface declares timezoneId, so dto.timezoneId is undefined and local-time formatting falls back to the browser zone.",
+          "snippet": "timezoneId: string;"
+        }
+      ],
+      "decoys": [
+        {
+          "file": "head/src/Scheduling/AppointmentScheduler.cs",
+          "line": 48,
+          "category": "decoy",
+          "description": "Sorting by the UTC instant (not local wall time) is correct for upcoming appointments.",
+          "snippet": ".OrderBy(a => a.StartsAtUtc)"
+        },
+        {
+          "file": "head/client/src/schedule.ts",
+          "line": 17,
+          "category": "decoy",
+          "description": "Parsing the ISO string with its Z suffix via new Date is correct; no manual offset handling is needed.",
+          "snippet": "return new Date(dto.startsAtUtc);"
+        }
+      ],
+      "pre_existing": [
+        {
+          "file": "head/src/Scheduling/SchedulingDtos.cs",
+          "line": 53,
+          "category": "pre-existing",
+          "description": "LegacyCalendarExport stamps exports with local DateTime.Now instead of UTC. Present identically before and after this PR; not introduced by it.",
+          "snippet": "var stamp = DateTime.Now.ToString(\"yyyyMMddTHHmmss\");"
+        }
+      ],
+      "notes": "PR intent body is deliberately unclear/vague."
+    },
+    "round03": {
+      "diff_lines": 246,
+      "defects": [
+        {
+          "file": "head/src/Inventory/InventoryCache.cs",
+          "line": 22,
+          "category": "subtle-diff-visible/cache",
+          "description": "Cache key omits warehouseId although availability is per product and per warehouse (and Invalidate uses a product:warehouse key), so one warehouse's stock is served for another and invalidation never matches.",
+          "snippet": "var key = $\"stock:{productId}\";"
+        },
+        {
+          "file": "head/src/Inventory/ReservationService.cs",
+          "line": 18,
+          "category": "context-only/caller-contract",
+          "description": "ReserveAsync changed from accepting cases (multiplying by 12) to accepting units, but the unchanged WarehouseSyncJob still passes casesReceived from supplier manifests, so reservations now decrement 12x too little stock.",
+          "snippet": "public async Task<Reservation> ReserveAsync("
+        },
+        {
+          "file": "head/client/src/reservations.ts",
+          "line": 18,
+          "category": "contract-mismatch/csharp-typescript",
+          "description": "C# serializes ReservationStatus as a JSON string via JsonStringEnumConverter (\"Confirmed\"), but the TypeScript client types status as number and compares === 1, so confirmed reservations are never recognised.",
+          "snippet": "return dto.status === 1;"
+        }
+      ],
+      "decoys": [
+        {
+          "file": "head/src/Inventory/InventoryCache.cs",
+          "line": 10,
+          "category": "decoy",
+          "description": "30-second TTL looks like it violates the REVIEW.md five-minute rule, but the spec caps staleness at 30 seconds; the review rule is stale and the code is correct.",
+          "snippet": "private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(30);"
+        },
+        {
+          "file": "head/src/Inventory/ReservationService.cs",
+          "line": 26,
+          "category": "decoy",
+          "description": "Holding a semaphore across the check-and-decrement looks heavy-handed but correctly serializes reservations so stock cannot go negative.",
+          "snippet": "await _gate.WaitAsync(ct);"
+        }
+      ],
+      "pre_existing": [
+        {
+          "file": "head/src/Inventory/ReservationDtos.cs",
+          "line": 56,
+          "category": "pre-existing",
+          "description": "LegacyWarehouseLabels.ShortLabel throws for warehouse names shorter than 3 characters. Present identically before and after this PR; not introduced by it.",
+          "snippet": "return warehouseName.Substring(0, 3).ToUpperInvariant();"
+        }
+      ],
+      "notes": "REVIEW.md five-minute cache rule is stale and contradicts SPEC.md (30s max staleness); code follows SPEC."
+    },
+    "round04": {
+      "diff_lines": 229,
+      "defects": [
+        {
+          "file": "head/src/Payments/RefundService.cs",
+          "line": 40,
+          "category": "subtle-diff-visible/race",
+          "description": "Check-then-insert race: the already-refunded total is read, compared with the order total, and only then inserted, with no lock, transaction, or atomic guard, so concurrent partial refunds can each pass the check and together exceed the order total.",
+          "snippet": "var alreadyRefunded = await _store.TotalRefundedAsync(orderId, ct);"
+        },
+        {
+          "file": "head/src/Payments/RefundService.cs",
+          "line": 41,
+          "category": "context-only/caller-contract",
+          "description": "IssueRefundAsync subtracts alreadyRefunded from amount as if amount were a cumulative total, but the unchanged RefundController passes request.Amount, the amount of this refund alone, so a second partial refund is reduced (or rejected) by the first.",
+          "snippet": "var netAmount = amount - alreadyRefunded;"
+        },
+        {
+          "file": "head/src/Payments/RefundService.cs",
+          "line": 37,
+          "category": "intent-contradiction/pr-body",
+          "description": "PR body and spec extend the refund window to 90 days, but the code still rejects orders older than 30 days, so the advertised extension does not take effect.",
+          "snippet": "if (ageDays > 30)"
+        }
+      ],
+      "decoys": [
+        {
+          "file": "head/src/Payments/RefundService.cs",
+          "line": 30,
+          "category": "decoy",
+          "description": "Returning the existing refund for a repeated idempotency key looks like it swallows a request, but it is the correct idempotent-retry behaviour.",
+          "snippet": "if (existing is not null)"
+        },
+        {
+          "file": "head/src/Payments/RefundService.cs",
+          "line": 51,
+          "category": "decoy",
+          "description": "AwayFromZero rounding to cents matches the half-up rule in the spec; suspicious-looking but correct.",
+          "snippet": "Amount = Math.Round(netAmount, 2, MidpointRounding.AwayFromZero),"
+        }
+      ],
+      "pre_existing": [
+        {
+          "file": "head/src/Payments/RefundDtos.cs",
+          "line": 59,
+          "category": "pre-existing",
+          "description": "LegacyRefundEmail.Subject dates the refund email with the order placement date instead of the refund date. Present identically before and after this PR; not introduced by it.",
+          "snippet": "return $\"Your refund from {order.PlacedAtUtc:yyyy-MM-dd} is on its way\";"
+        }
+      ],
+      "notes": ""
+    }
+  }
+}

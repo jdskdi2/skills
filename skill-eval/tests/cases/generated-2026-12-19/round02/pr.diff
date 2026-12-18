@@ -1,0 +1,236 @@
+--- a/client/src/schedule.ts
++++ b/client/src/schedule.ts
+@@ -1,9 +1,45 @@
+ export interface AppointmentDto {
+   id: string;
+   startsAtUtc: string;
++  timezoneId: string;
+   patientId: string;
++}
++
++export async function fetchAppointments(patientId: string): Promise<AppointmentDto[]> {
++  const res = await fetch(`/api/appointments?patientId=${encodeURIComponent(patientId)}`);
++  if (!res.ok) {
++    throw new Error(`Appointments failed: ${res.status}`);
++  }
++  return (await res.json()) as AppointmentDto[];
+ }
+ 
+ export function startInstant(dto: AppointmentDto): Date {
+   return new Date(dto.startsAtUtc);
+ }
++
++export function sortByStart(items: AppointmentDto[]): AppointmentDto[] {
++  return [...items].sort((a, b) => startInstant(a).getTime() - startInstant(b).getTime());
++}
++
++export function localLabel(dto: AppointmentDto): string {
++  return new Intl.DateTimeFormat("en-US", {
++    timeZone: dto.timezoneId,
++    dateStyle: "medium",
++    timeStyle: "short",
++  }).format(startInstant(dto));
++}
++
++export function isUpcoming(dto: AppointmentDto, now: Date): boolean {
++  return startInstant(dto).getTime() >= now.getTime();
++}
++
++export function groupByDay(items: AppointmentDto[]): Map<string, AppointmentDto[]> {
++  const groups = new Map<string, AppointmentDto[]>();
++  for (const item of sortByStart(items)) {
++    const key = item.startsAtUtc.slice(0, 10);
++    const bucket = groups.get(key) ?? [];
++    bucket.push(item);
++    groups.set(key, bucket);
++  }
++  return groups;
++}
+--- a/client/src/scheduleView.ts
++++ b/client/src/scheduleView.ts
+@@ -1,8 +1,17 @@
+-import { AppointmentDto, startInstant } from "./schedule";
++import { AppointmentDto, isUpcoming, localLabel, sortByStart } from "./schedule";
+ 
+-export function renderAppointments(items: AppointmentDto[]): string {
+-  const rows = items
+-    .map((item) => `<li>${startInstant(item).toISOString()}</li>`)
++export function renderAppointments(items: AppointmentDto[], now: Date): string {
++  const upcoming = sortByStart(items).filter((item) => isUpcoming(item, now));
++  if (upcoming.length === 0) {
++    return `<section class="appointments"><p>No upcoming appointments.</p></section>`;
++  }
++  const rows = upcoming
++    .map((item) => `<li><span>${localLabel(item)}</span><span>${item.patientId}</span></li>`)
+     .join("");
+-  return `<section class="appointments"><ul>${rows}</ul></section>`;
++  return `<section class="appointments"><h2>Appointments</h2><ul>${rows}</ul></section>`;
+ }
++
++export function renderCount(items: AppointmentDto[], now: Date): string {
++  const count = items.filter((item) => isUpcoming(item, now)).length;
++  return `<p class="count">${count} upcoming</p>`;
++}
+--- a/src/Scheduling/AppointmentScheduler.cs
++++ b/src/Scheduling/AppointmentScheduler.cs
+@@ -15,6 +15,13 @@
+ 
+     public Appointment Book(string patientId, DateTimeOffset startsAtUtc, string timeZoneId)
+     {
++        if (string.IsNullOrWhiteSpace(patientId))
++            throw new ArgumentException("Patient is required.", nameof(patientId));
++        var zone = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
++        var local = TimeZoneInfo.ConvertTime(startsAtUtc, zone);
++        if (local.Hour < 8 || local.Hour >= 18)
++            throw new InvalidOperationException("Appointments run 08:00-18:00 local time.");
++
+         var appointment = new Appointment
+         {
+             Id = Guid.NewGuid(),
+@@ -25,6 +32,44 @@
+         _store.Insert(appointment);
+         return appointment;
+     }
++
++    public DateTimeOffset NextDaySameLocalTime(DateTimeOffset start, string timeZoneId)
++    {
++        var zone = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
++        var local = TimeZoneInfo.ConvertTime(start, zone);
++        var nextLocal = local.AddDays(1);
++        return nextLocal.ToUniversalTime();
++    }
++
++    public IReadOnlyList<Appointment> Upcoming(IEnumerable<Appointment> appointments, DateTimeOffset nowUtc)
++    {
++        return appointments
++            .Where(a => a.StartsAtUtc >= nowUtc)
++            .OrderBy(a => a.StartsAtUtc)
++            .ToList();
++    }
++
++    public bool Overlaps(Appointment a, Appointment b, TimeSpan duration)
++    {
++        var aEnd = a.StartsAtUtc + duration;
++        var bEnd = b.StartsAtUtc + duration;
++        return a.StartsAtUtc < bEnd && b.StartsAtUtc < aEnd;
++    }
++
++    public string DescribeLocal(Appointment appointment)
++    {
++        var zone = TimeZoneInfo.FindSystemTimeZoneById(appointment.TimeZoneId);
++        var local = TimeZoneInfo.ConvertTime(appointment.StartsAtUtc, zone);
++        return local.ToString("yyyy-MM-dd HH:mm");
++    }
++
++    public IReadOnlyList<string> WorkingHoursLabels()
++    {
++        var labels = new List<string>();
++        for (var hour = 8; hour < 18; hour++)
++            labels.Add($"{hour:00}:00");
++        return labels;
++    }
+ }
+ 
+ public interface IAppointmentStore
+--- a/src/Scheduling/ReminderService.cs
++++ b/src/Scheduling/ReminderService.cs
+@@ -12,9 +12,35 @@
+         _store = store ?? throw new ArgumentNullException(nameof(store));
+     }
+ 
++    public Reminder ScheduleReminder(Appointment appointment)
++    {
++        if (appointment is null)
++            throw new ArgumentNullException(nameof(appointment));
++
++        var reminder = new Reminder
++        {
++            Id = Guid.NewGuid(),
++            AppointmentId = appointment.Id,
++            SendAtUtc = appointment.StartsAtUtc.AddHours(-24),
++            Channel = "email",
++        };
++        _store.Insert(reminder);
++        return reminder;
++    }
++
++    public string ReminderText(Appointment appointment)
++    {
++        return $"Reminder: your appointment is at {appointment.StartsAtUtc:yyyy-MM-dd HH:mm} UTC.";
++    }
++
+     public IReadOnlyList<string> SupportedChannels()
+     {
+         return new[] { "email", "sms" };
++    }
++
++    public bool IsDue(Reminder reminder, DateTimeOffset nowUtc)
++    {
++        return reminder.SendAtUtc <= nowUtc && !reminder.Sent;
+     }
+ }
+ 
+--- a/src/Scheduling/SchedulingDtos.cs
++++ b/src/Scheduling/SchedulingDtos.cs
+@@ -19,6 +19,33 @@
+     public bool Sent { get; init; }
+ }
+ 
++public sealed class AppointmentDto
++{
++    public string Id { get; init; } = "";
++    public string StartsAtUtc { get; init; } = "";
++    public string TimeZoneId { get; init; } = "UTC";
++    public string PatientId { get; init; } = "";
++}
++
++public static class AppointmentMapper
++{
++    public static AppointmentDto ToDto(Appointment appointment)
++    {
++        return new AppointmentDto
++        {
++            Id = appointment.Id.ToString(),
++            StartsAtUtc = appointment.StartsAtUtc.ToUniversalTime().ToString("o"),
++            TimeZoneId = appointment.TimeZoneId,
++            PatientId = appointment.PatientId,
++        };
++    }
++
++    public static string Summary(Appointment appointment)
++    {
++        return $"{appointment.PatientId} at {appointment.StartsAtUtc:u} ({appointment.TimeZoneId})";
++    }
++}
++
+ public static class LegacyCalendarExport
+ {
+     public static string ExportLine(Appointment appointment)
+--- a/tests/AppointmentSchedulerTests.cs
++++ b/tests/AppointmentSchedulerTests.cs
+@@ -20,4 +20,25 @@
+         var booked = scheduler.Book("p-1", start, "America/New_York");
+         Assert.Equal(start, booked.StartsAtUtc);
+     }
++
++    [Fact]
++    public void UpcomingIsSortedByInstant()
++    {
++        var scheduler = new AppointmentScheduler(new MemoryStore());
++        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
++        var later = new Appointment { StartsAtUtc = now.AddHours(5) };
++        var sooner = new Appointment { StartsAtUtc = now.AddHours(1) };
++        var result = scheduler.Upcoming(new[] { later, sooner }, now);
++        Assert.Same(sooner, result[0]);
++    }
++
++    [Fact]
++    public void OverlapDetectsSharedTime()
++    {
++        var scheduler = new AppointmentScheduler(new MemoryStore());
++        var now = new DateTimeOffset(2026, 6, 1, 13, 0, 0, TimeSpan.Zero);
++        var a = new Appointment { StartsAtUtc = now };
++        var b = new Appointment { StartsAtUtc = now.AddMinutes(30) };
++        Assert.True(scheduler.Overlaps(a, b, TimeSpan.FromHours(1)));
++    }
+ }
