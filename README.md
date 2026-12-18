@@ -6,8 +6,6 @@
 | `pr-code-review` | 동료 PR 리뷰 | PR 의도를 먼저 확인하고, 확실한 이슈(confidence 80 이상)만 걸러 게시한다. | 의도·구조 섹션 + Blocker / Warning / Nit 표 |
 | `skill-eval` | 스킬 평가·개선 | 평가 지표를 먼저 승인받은 뒤, 격리 환경에서 비교 실행하고 블라인드 채점(지표별 5점, 총점 없음)한다. | 보고서 + `tests/` 이력 + `dashboard.html` |
 
-각 스킬의 `tests/` 폴더에는 `skill-eval`로 돌린 최종 평가 결과(지표, 원본 findings, 보고서, dashboard)가 들어 있다.
-
 ## 설치
 
 ```bash
