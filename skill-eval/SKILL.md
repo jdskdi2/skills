@@ -15,7 +15,7 @@ trigger (fires in the right situations, not in wrong ones).
 
 - Take the skill name/path from the argument. If missing, ask.
   If ambiguous, show candidates and let the user pick.
-- Read the skill's README and SKILL.md. State its intent in one
+- Read the skill's SKILL.md (and README.md if present). State its intent in one
   line and its behavior in a short summary, and confirm with
   the user. List anything unclear as questions. Never guess the
   intent and evaluate against the guess.
@@ -43,8 +43,9 @@ comparison.
 - Leakage audit per case: "Could this case have been written
   before seeing the skill body and the answer?" If not, rewrite.
   Never put the answer in the case or the rubric.
-- Default 10 cases, quick mode 4. Auto-generated cases are
-  drafts only; human review before execution.
+- Default 10 cases; use quick mode (4 cases) for focused
+  wording/format edits or cost-constrained checks. Auto-generated
+  cases are drafts only; human review before execution.
 
 ## 3. Run paired and isolated
 
@@ -95,7 +96,7 @@ Order: deterministic checks → script grading → LLM judge.
   results must all be visible in the run folder.
 - Append one row to tests/README.md per run: date, version,
   per-metric scores, delta, condition changes, report link.
-- Regenerate dashboard.html with scripts/dashboard.py.
+- Regenerate dashboard.html with skill-eval's scripts/dashboard.py.
   The markdown index is the source of truth; HTML is generated.
 - Comparison refusal: runs with different metrics, cases, or
   judge are marked non-comparable in the index. Do not place

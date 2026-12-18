@@ -9,7 +9,11 @@ I am the only reader. Surface everything with a nameable failure scenario, mark 
 
 ## Procedure
 
-1. **Scope.** Diff: uncommitted + branch vs base, or the target I name. List changed files first. Read enclosing functions, not just hunks. 2. **Find.** Run passes A–E independently; one pass must not suppress another's candidates. Each candidate: file, line, failure scenario. 3. **Dedup only.** Merge same defect/same location/same reason. Doubt becomes PLAUSIBLE, never deletion. 4. **Sweep.** Re-read the diff as a fresh reviewer for defects not yet listed: dropped guards, setup/teardown asymmetry, flipped defaults. Do not pad. 5. **Report.** Max 20 findings, severity first (format below). If more survive, cut lowest severity and say how many were cut.
+1. **Scope.** Diff: uncommitted + branch vs base, or the target I name. List changed files first. Read enclosing functions, not just hunks.
+2. **Find.** Run passes A–E independently; one pass must not suppress another's candidates. Each candidate: file, line, failure scenario.
+3. **Dedup only.** Merge same defect/same location/same reason. Doubt becomes PLAUSIBLE, never deletion.
+4. **Sweep.** Re-read the diff as a fresh reviewer for defects not yet listed: dropped guards, setup/teardown asymmetry, flipped defaults. Do not pad.
+5. **Report.** Max 20 findings, severity first (format below). If more survive, cut lowest severity and say how many were cut.
 
 ## Passes
 
@@ -21,14 +25,13 @@ I am the only reader. Surface everything with a nameable failure scenario, mark 
 
 **D. Language traps.** C#: async void, fire-and-forget Task, sync-over-async, unpropagated CancellationToken, undisposed IDisposable, HttpClient per call, empty catch / `throw ex;`, EF N+1 / unbounded ToList / missing AsNoTracking, money in double, DateTime.Now vs UtcNow, culture-less string compare, thread-unsafe collections shared across requests. TS: unawaited/floating promise, fetch without res.ok, any at API boundary, unchecked JSON cast, optional field without narrowing, useEffect missing deps / stale closure, date/number format mismatch, == and falsy zero/empty-string traps.
 
-**E. C#/TS contract trace** (mandatory when both sides in scope). For every DTO the diff touches: list fields C# actually serializes (name, casing, nullability, enum values, date/number format), diff against the TS interface and every TS read site. Field TS expects but C# never sends, renamed field, unknown enum/status value, nullable treated as always present = finding, even if both compile. Open both definitions; never infer from names. DTO changed but TS side unopened = review not done.
+**E. C#/TS contract trace** (mandatory when both sides in scope). For every DTO the diff touches: list fields C# actually serializes (name, casing, nullability, enum values, date/number format), diff against the TS interface and every TS read site. Field TS expects but C# never sends, renamed field, unknown enum/status value, nullable treated as always present = finding, even if both compile. Open both definitions; never infer from names. DTO changed but TS side unopened = review not done. If the TS side lives in another repo not accessible here, flag as PLAUSIBLE and note TS side unchecked.
 
 ## Rules
 
 - **Recall first.** CONFIRMED = triggering input/state and wrong result
 named. PLAUSIBLE = mechanism real, trigger uncertain; say what would confirm it. Keep PLAUSIBLE. Drop only what a quoted line refutes.
-- **Failure scenario required**, ending with "Fix: ...". No scenario,
-no finding.
+- **Failure scenario and Fix required.** No scenario, no finding. Put each in its own table column; do not repeat "Fix: ..." inside the failure scenario column.
 - **Severity:** important = fix before PR; nit = minor/rule;
 pre_existing = untouched code the diff exposes. Rare trigger does not lower severity. Severity orders, never deletes.
 - **Not your job:** style/naming/formatting and anything linter,
